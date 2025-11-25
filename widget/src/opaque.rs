@@ -177,7 +177,7 @@ where
     ) {
         let (layout, tree) = layout.iter_mut(&mut tree.children).next().unwrap();
 
-        let is_mouse_press = matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)));
+        let is_mouse_press = matches!(event, Event::Mouse(mouse::Event::ButtonPressed { .. }));
         let is_wheel_scroll = matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }));
 
         self.content

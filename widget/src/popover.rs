@@ -446,8 +446,10 @@ where
 
         if matches!(
             event,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                | Event::Touch(touch::Event::FingerPressed { .. })
+            Event::Mouse(mouse::Event::ButtonPressed {
+                button: mouse::Button::Left,
+                ..
+            }) | Event::Touch(touch::Event::FingerPressed { .. })
         ) && !is_inside
         {
             if is_over_base {

@@ -389,7 +389,10 @@ where
         for (event, &status) in events.iter().zip(&event_statuses) {
             match (event, status) {
                 (
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonPressed {
+                        button: mouse::Button::Left,
+                        ..
+                    }),
                     event::Status::Ignored,
                 ) => {
                     if let Some(position) = cursor.position() {

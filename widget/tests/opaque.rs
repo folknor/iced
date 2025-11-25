@@ -26,7 +26,10 @@ const VIEWPORT: Size = Size::new(1000.0, 1000.0);
 /// A left-button press at the given position.
 fn press(position: Point) -> (Event, Cursor) {
     (
-        Event::Mouse(mouse::Event::ButtonPressed(Button::Left)),
+        Event::Mouse(mouse::Event::ButtonPressed {
+            button: Button::Left,
+            modifiers: Default::default(),
+        }),
         Cursor::Available(position),
     )
 }

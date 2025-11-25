@@ -108,9 +108,10 @@ fn dragging_a_title_bar_publishes_picked_and_dropped_events() {
     );
     simulator.point_at(pick_position);
 
-    let _ = simulator.simulate([core::Event::Mouse(mouse::Event::ButtonPressed(
-        mouse::Button::Left,
-    ))]);
+    let _ = simulator.simulate([core::Event::Mouse(mouse::Event::ButtonPressed {
+        button: mouse::Button::Left,
+        modifiers: Default::default(),
+    })]);
 
     let messages: Vec<Message> = simulator.drain().collect();
     assert_eq!(
