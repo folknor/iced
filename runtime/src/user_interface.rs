@@ -1,4 +1,5 @@
 //! Implement your own event loop to drive a user interface.
+use crate::core::clipboard::ClipboardKind;
 use crate::core::event::{self, Event};
 use crate::core::keyboard;
 use crate::core::layout;
@@ -421,7 +422,7 @@ where
                     if let operation::Outcome::Some(text) = copy.finish()
                         && !text.is_empty()
                     {
-                        clipboard.write = Some(text.into());
+                        clipboard.write = Some((ClipboardKind::Standard, text.into()));
                     }
                 }
                 _ => {}
