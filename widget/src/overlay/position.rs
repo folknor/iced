@@ -12,12 +12,28 @@ pub enum Position {
     },
     /// The popup will appear on the top of the widget.
     Top,
+    /// The popup will appear on the top of the widget, aligned to the left.
+    TopLeft,
+    /// The popup will appear on the top of the widget, aligned to the right.
+    TopRight,
     /// The popup will appear on the bottom of the widget.
     Bottom,
+    /// The popup will appear on the bottom of the widget, aligned to the left.
+    BottomLeft,
+    /// The popup will appear on the bottom of the widget, aligned to the right.
+    BottomRight,
     /// The popup will appear on the left of the widget.
     Left,
+    /// The popup will appear on the left of the widget, aligned to the top.
+    LeftTop,
+    /// The popup will appear on the left of the widget, aligned to the bottom.
+    LeftBottom,
     /// The popup will appear on the right of the widget.
     Right,
+    /// The popup will appear on the right of the widget, aligned to the top.
+    RightTop,
+    /// The popup will appear on the right of the widget, aligned to the bottom.
+    RightBottom,
     /// The popup will follow the cursor.
     FollowCursor,
 }
@@ -67,6 +83,34 @@ impl Position {
             Position::Bottom => Side::Bottom.offset(content_bounds, popup, gap),
             Position::Left => Side::Left.offset(content_bounds, popup, gap),
             Position::Right => Side::Right.offset(content_bounds, popup, gap),
+            Position::TopLeft => {
+                Point::new(content_bounds.x, content_bounds.y - popup.height - gap)
+            }
+            Position::TopRight => Point::new(
+                content_bounds.x + content_bounds.width - popup.width,
+                content_bounds.y - popup.height - gap,
+            ),
+            Position::BottomLeft => Point::new(
+                content_bounds.x,
+                content_bounds.y + content_bounds.height + gap,
+            ),
+            Position::BottomRight => Point::new(
+                content_bounds.x + content_bounds.width - popup.width,
+                content_bounds.y + content_bounds.height + gap,
+            ),
+            Position::LeftTop => Point::new(content_bounds.x - popup.width - gap, content_bounds.y),
+            Position::LeftBottom => Point::new(
+                content_bounds.x - popup.width - gap,
+                content_bounds.y + content_bounds.height - popup.height,
+            ),
+            Position::RightTop => Point::new(
+                content_bounds.x + content_bounds.width + gap,
+                content_bounds.y,
+            ),
+            Position::RightBottom => Point::new(
+                content_bounds.x + content_bounds.width + gap,
+                content_bounds.y + content_bounds.height - popup.height,
+            ),
         };
 
         let mut rectangle = Rectangle {
