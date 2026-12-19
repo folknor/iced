@@ -1,0 +1,13 @@
+project = "iced"
+
+# Foreign checkout (squidowl/iced fork of iced-rs/iced): upstream's Unicode
+# is not ours to police, and rewriting it would conflict on every rebase.
+[gremlins]
+disable = true
+
+# Upstream (squidowl widget-impl) code we don't carry patches for.
+[lints]
+allow_exact = [
+    "cargo::unused_dependencies@Cargo.toml",
+    "clippy::unnecessary_as_slice@vello_cpu/src/layer.rs",
+]
