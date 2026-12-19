@@ -16,11 +16,11 @@ of iced-rs/iced.
   (`brokkr.toml`, `AGENTS.md`).
 - Remotes in this clone: `origin` = folknor/iced (ours), `upstream` =
   squidowl/iced. Older checkouts had them the other way round.
-- Work happens on local `master`, but it is **published to the `sluggrs`
-  branch** on `origin`: downstream apps (e.g. ratatoskr) point their iced
-  dependency at that branch. Push with
-  `git push --force-with-lease origin master:sluggrs`. Other branches on
-  `origin` are historical.
+- Work happens on `master` and is published to `master` on `origin`, which
+  downstream apps (e.g. ratatoskr) point their iced dependency at. Push with
+  `git push --force-with-lease origin master`. Other branches on `origin`
+  are historical; `sluggrs` is the old publish branch, kept until every
+  downstream app has moved off it.
 
 ## Moving to a new squidowl base
 
