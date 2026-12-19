@@ -7,10 +7,9 @@ use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
 use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
 use crate::nudge;
 
-use rustc_hash::FxHashMap;
-use std::collections::hash_map;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{self, AtomicU64};
-use std::sync::{self, Arc, RwLock};
+use std::sync::{self, Arc};
 
 pub use crate::graphics::Text;
 
@@ -34,12 +33,17 @@ pub enum Item {
     },
 }
 
+/// Retained text that can be drawn on later frames without being recorded
+/// again.
+///
+/// A cached draw is identified by its payload allocation, not by a version
+/// counter: clones of one [`Cache`] can be updated independently and would
+/// otherwise reach the same version with different text.
 #[derive(Debug, Clone)]
 pub struct Cache {
     id: Id,
     group: cache::Group,
     text: Arc<[Text]>,
-    version: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,7 +61,6 @@ impl Cache {
             id: Id(NEXT_ID.fetch_add(1, atomic::Ordering::Relaxed)),
             group,
             text: Arc::from(text),
-            version: 0,
         })
     }
 
@@ -67,57 +70,71 @@ impl Cache {
         }
 
         self.text = Arc::from(text);
-        self.version += 1;
     }
 }
 
-struct Upload {
+/// One drawn occurrence of a cached payload, with its own sluggrs stream.
+///
+/// The same cache can be drawn several times in one frame at different
+/// placements; each occurrence claims its own placement so one recording
+/// never overwrites another.
+struct Placement {
     renderer: sluggrs::TextRenderer,
     buffer_cache: BufferCache,
+    /// The payload this stream was recorded from. The weak reference keeps
+    /// the allocation alive, so its address cannot be reused by another
+    /// payload while this placement exists.
+    payload: sync::Weak<[Text]>,
     transformation: Transformation,
-    version: usize,
-    group_version: usize,
-    text: sync::Weak<[Text]>,
-    _atlas: sync::Weak<()>,
+    bounds: Rectangle,
+    /// Number of payload sources (paragraphs, editors, raw buffers) that
+    /// were alive when recorded. Sources only ever die, so an unchanged
+    /// count means an unchanged set.
+    live_sources: usize,
+    /// Whether the last record succeeded. A failed record leaves the
+    /// stream unusable for replay.
+    valid: bool,
+    /// Taken by an occurrence this frame.
+    claimed: bool,
+    /// Recorded or replayed into this frame, so it participates in the
+    /// atlas frame and is drawn.
+    ready: bool,
 }
 
-#[derive(Default)]
-pub struct Storage {
-    groups: FxHashMap<cache::Group, Group>,
-    uploads: FxHashMap<Id, Upload>,
+struct Upload {
+    group: cache::Group,
+    placements: Vec<Placement>,
 }
 
 struct Group {
     atlas: sluggrs::TextAtlas,
-    version: usize,
-    should_trim: bool,
-    handle: Arc<()>, // Keeps track of active uploads
+    /// Between `begin_frame` and `trim`.
+    open: bool,
+}
+
+#[derive(Default)]
+struct Storage {
+    groups: FxHashMap<cache::Group, Group>,
+    uploads: FxHashMap<Id, Upload>,
 }
 
 impl Storage {
-    fn get(&self, cache: &Cache) -> Option<(&sluggrs::TextAtlas, &Upload)> {
-        if cache.text.is_empty() {
-            return None;
-        }
-
-        self.groups
-            .get(&cache.group)
-            .map(|group| &group.atlas)
-            .zip(self.uploads.get(&cache.id))
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         viewport: &sluggrs::Viewport,
-        encoder: &mut wgpu::CommandEncoder,
         format: wgpu::TextureFormat,
         state: &sluggrs::Cache,
         cache: &Cache,
-        new_transformation: Transformation,
+        transformation: Transformation,
         bounds: Rectangle,
-    ) {
+    ) -> Slot {
+        if cache.text.is_empty() {
+            return Slot::Skipped;
+        }
+
         let group_count = self.groups.len();
 
         let group = self.groups.entry(cache.group).or_insert_with(|| {
@@ -131,127 +148,203 @@ impl Storage {
                 atlas: sluggrs::TextAtlas::with_color_mode(
                     device, queue, state, format, COLOR_MODE,
                 ),
-                version: 0,
-                should_trim: false,
-                handle: Arc::new(()),
+                open: false,
             }
         });
 
-        match self.uploads.entry(cache.id) {
-            hash_map::Entry::Occupied(entry) => {
-                let upload = entry.into_mut();
+        if !group.open {
+            group.atlas.begin_frame();
+            group.open = true;
+        }
 
-                if upload.version != cache.version
-                    || upload.group_version != group.version
-                    || upload.transformation != new_transformation
+        let upload = self.uploads.entry(cache.id).or_insert_with(|| Upload {
+            group: cache.group,
+            placements: Vec::new(),
+        });
+
+        let payload = Arc::downgrade(&cache.text);
+        // Held until this occurrence is replayed or recorded.
+        let sources = live_sources(&cache.text);
+        let live_sources = sources.len();
+
+        let exact = upload.placements.iter().position(|placement| {
+            !placement.claimed
+                && placement.valid
+                && sync::Weak::ptr_eq(&placement.payload, &payload)
+                && placement.transformation == transformation
+                && placement.bounds == bounds
+                && placement.live_sources == live_sources
+        });
+
+        let index = match exact {
+            Some(index) => index,
+            None => {
+                if let Some(index) = upload
+                    .placements
+                    .iter()
+                    .position(|placement| !placement.claimed)
                 {
-                    if !cache.text.is_empty() {
-                        let _ = prepare(
-                            device,
-                            queue,
-                            viewport,
-                            encoder,
-                            &mut upload.renderer,
-                            &mut group.atlas,
-                            &mut upload.buffer_cache,
-                            &cache.text,
-                            bounds,
-                            new_transformation,
-                        );
+                    let placement = &mut upload.placements[index];
+
+                    // sluggrs keys its per-area cache by buffer address and
+                    // does not compare contents. A different payload can
+                    // hold a new buffer at a dead buffer's address, so it
+                    // gets a fresh stream.
+                    if !sync::Weak::ptr_eq(&placement.payload, &payload) {
+                        placement.renderer = new_renderer(&mut group.atlas, device);
+                        placement.payload = payload;
                     }
 
-                    // Only trim if glyphs have changed
-                    group.should_trim = group.should_trim || upload.version != cache.version;
-
-                    upload.text = Arc::downgrade(&cache.text);
-                    upload.version = cache.version;
-                    upload.group_version = group.version;
-                    upload.transformation = new_transformation;
-
-                    upload.buffer_cache.trim();
-                }
-            }
-            hash_map::Entry::Vacant(entry) => {
-                let mut renderer = sluggrs::TextRenderer::new(
-                    &mut group.atlas,
-                    device,
-                    wgpu::MultisampleState::default(),
-                    None,
-                );
-
-                let mut buffer_cache = BufferCache::new();
-
-                if !cache.text.is_empty() {
-                    let _ = prepare(
-                        device,
-                        queue,
-                        viewport,
-                        encoder,
-                        &mut renderer,
-                        &mut group.atlas,
-                        &mut buffer_cache,
-                        &cache.text,
+                    index
+                } else {
+                    upload.placements.push(Placement {
+                        renderer: new_renderer(&mut group.atlas, device),
+                        buffer_cache: BufferCache::new(),
+                        payload,
+                        transformation,
                         bounds,
-                        new_transformation,
+                        live_sources,
+                        valid: false,
+                        claimed: false,
+                        ready: false,
+                    });
+
+                    log::debug!(
+                        "New text placement: {} (placements: {})",
+                        cache.id.0,
+                        upload.placements.len()
                     );
+
+                    upload.placements.len() - 1
                 }
-
-                let _ = entry.insert(Upload {
-                    renderer,
-                    buffer_cache,
-                    transformation: new_transformation,
-                    version: 0,
-                    group_version: group.version,
-                    text: Arc::downgrade(&cache.text),
-                    _atlas: Arc::downgrade(&group.handle),
-                });
-
-                group.should_trim = cache.group.is_singleton();
-
-                log::debug!(
-                    "New text upload: {} (total: {})",
-                    cache.id.0,
-                    self.uploads.len()
-                );
             }
+        };
+
+        let placement = &mut upload.placements[index];
+        placement.claimed = true;
+
+        let replayed = exact.is_some()
+            && placement
+                .renderer
+                .replay(&mut group.atlas, viewport)
+                .is_ok();
+
+        if !replayed {
+            let result = record(
+                queue,
+                viewport,
+                &mut placement.renderer,
+                &mut group.atlas,
+                &mut placement.buffer_cache,
+                &cache.text,
+                bounds,
+                transformation,
+            );
+
+            log_prepare_error(result);
+
+            placement.valid = result.is_ok();
+            placement.transformation = transformation;
+            placement.bounds = bounds;
+            placement.live_sources = live_sources;
+
+            // Replay allocates nothing, so trimming after one would evict
+            // every shaped buffer. Only trim after a record.
+            placement.buffer_cache.trim();
+        }
+
+        placement.ready = replayed || placement.valid;
+        drop(sources);
+
+        if placement.ready {
+            Slot::Cached {
+                id: cache.id,
+                placement: index,
+            }
+        } else {
+            Slot::Skipped
         }
     }
 
-    pub fn trim(&mut self) {
-        self.uploads
-            .retain(|_id, upload| upload.text.strong_count() > 0);
-
-        self.groups.retain(|id, group| {
-            let active_uploads = Arc::weak_count(&group.handle);
-
-            if active_uploads == 0 {
-                log::debug!("Dropping text atlas: {id:?}");
-
-                return false;
+    fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
+        for (key, group) in &mut self.groups {
+            if !group.open {
+                continue;
             }
 
-            if group.should_trim {
-                log::trace!("Trimming text atlas: {id:?}");
+            group.atlas.finish_frame(
+                device,
+                queue,
+                encoder,
+                self.uploads
+                    .values_mut()
+                    .filter(|upload| upload.group == *key)
+                    .flat_map(|upload| upload.placements.iter_mut())
+                    .filter(|placement| placement.ready)
+                    .map(|placement| &mut placement.renderer),
+            );
+        }
+    }
 
+    fn get(&self, id: Id, placement: usize) -> Option<(&sluggrs::TextAtlas, &Placement)> {
+        let upload = self.uploads.get(&id)?;
+        let group = self.groups.get(&upload.group)?;
+
+        Some((&group.atlas, upload.placements.get(placement)?))
+    }
+
+    fn trim(&mut self) {
+        for group in self.groups.values_mut() {
+            if group.open {
                 group.atlas.trim();
-                group.should_trim = false;
+                group.open = false;
+            }
+        }
 
-                // We only need to worry about glyph fighting
-                // when the atlas may be shared by multiple
-                // uploads.
-                if !id.is_singleton() {
-                    log::debug!(
-                        "Invalidating text atlas: {id:?} \
-                        (uploads: {active_uploads})"
-                    );
+        self.uploads.retain(|id, upload| {
+            upload
+                .placements
+                .retain(|placement| placement.claimed && placement.payload.strong_count() > 0);
 
-                    group.version += 1;
-                }
+            for placement in &mut upload.placements {
+                placement.claimed = false;
+                placement.ready = false;
             }
 
-            true
+            if upload.placements.is_empty() {
+                log::debug!("Dropping text upload: {}", id.0);
+            }
+
+            !upload.placements.is_empty()
+        });
+
+        let live: FxHashSet<cache::Group> =
+            self.uploads.values().map(|upload| upload.group).collect();
+
+        self.groups.retain(|id, _| {
+            let keep = live.contains(id);
+
+            if !keep {
+                log::debug!("Dropping text atlas: {id:?}");
+            }
+
+            keep
         });
     }
+}
+
+/// Where an item of a batch was prepared, consumed in the same order by
+/// [`State::render`]. Only streams that recorded or replayed this frame get
+/// a drawable slot.
+enum Slot {
+    Immediate(usize),
+    Cached { id: Id, placement: usize },
+    Skipped,
+}
+
+struct Immediate {
+    renderer: sluggrs::TextRenderer,
+    ready: bool,
 }
 
 pub struct Viewport(sluggrs::Viewport);
@@ -272,37 +365,34 @@ impl Viewport {
 pub struct Pipeline {
     format: wgpu::TextureFormat,
     cache: sluggrs::Cache,
-    atlas: Arc<RwLock<sluggrs::TextAtlas>>,
 }
 
 impl Pipeline {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let cache = sluggrs::Cache::new(device);
-        let atlas = sluggrs::TextAtlas::with_color_mode(device, queue, &cache, format, COLOR_MODE);
-
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         Pipeline {
             format,
-            cache,
-            atlas: Arc::new(RwLock::new(atlas)),
+            cache: sluggrs::Cache::new(device),
         }
-    }
-
-    pub fn atlas(&self) -> &Arc<RwLock<sluggrs::TextAtlas>> {
-        &self.atlas
     }
 
     pub fn create_viewport(&self, device: &wgpu::Device) -> Viewport {
         Viewport(sluggrs::Viewport::new(device, &self.cache))
     }
-
-    pub fn trim(&self) {
-        self.atlas.write().expect("Write text atlas").trim();
-    }
 }
 
+/// The text state of one renderer.
+///
+/// It owns every atlas it draws from, so it alone runs each atlas frame:
+/// `begin_frame` on first use in [`State::prepare`], `finish_frame` in
+/// [`State::finish`], and `trim` in [`State::trim`].
 pub struct State {
-    renderers: Vec<sluggrs::TextRenderer>,
+    /// Created on the first immediate text, so renderers that only draw
+    /// cached text never allocate it.
+    atlas: Option<sluggrs::TextAtlas>,
+    atlas_open: bool,
+    renderers: Vec<Immediate>,
     prepare_layer: usize,
+    slots: Vec<Slot>,
     cache: BufferCache,
     storage: Storage,
 }
@@ -310,8 +400,11 @@ pub struct State {
 impl State {
     pub fn new() -> Self {
         Self {
+            atlas: None,
+            atlas_open: false,
             renderers: Vec::new(),
             prepare_layer: 0,
+            slots: Vec::new(),
             cache: BufferCache::default(),
             storage: Storage::default(),
         }
@@ -323,129 +416,216 @@ impl State {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         viewport: &Viewport,
-        encoder: &mut wgpu::CommandEncoder,
         batch: &Batch,
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
     ) {
-        let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
-
         for item in batch {
-            match item {
+            let slot = match item {
                 Item::Group {
                     transformation,
                     text,
                 } => {
-                    if self.renderers.len() <= self.prepare_layer {
-                        self.renderers.push(sluggrs::TextRenderer::new(
-                            &mut atlas,
+                    let atlas = self.atlas.get_or_insert_with(|| {
+                        sluggrs::TextAtlas::with_color_mode(
                             device,
-                            wgpu::MultisampleState::default(),
-                            None,
-                        ));
+                            queue,
+                            &pipeline.cache,
+                            pipeline.format,
+                            COLOR_MODE,
+                        )
+                    });
+
+                    if !self.atlas_open {
+                        atlas.begin_frame();
+                        self.atlas_open = true;
                     }
 
-                    let renderer = &mut self.renderers[self.prepare_layer];
-                    let result = prepare(
-                        device,
+                    if self.renderers.len() <= self.prepare_layer {
+                        self.renderers.push(Immediate {
+                            renderer: new_renderer(atlas, device),
+                            ready: false,
+                        });
+                    }
+
+                    let immediate = &mut self.renderers[self.prepare_layer];
+                    let result = record(
                         queue,
                         &viewport.0,
-                        encoder,
-                        renderer,
-                        &mut atlas,
+                        &mut immediate.renderer,
+                        atlas,
                         &mut self.cache,
                         text,
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
                     );
 
-                    match result {
-                        Ok(()) => {
-                            self.prepare_layer += 1;
-                        }
-                        Err(sluggrs::PrepareError::AtlasFull) => {
-                            // If the atlas cannot grow, then all bets are off.
-                            // Instead of panicking, we will just pray that the result
-                            // will be somewhat readable...
-                        }
-                        Err(sluggrs::PrepareError::Decoration(_)) => {
-                            // We never attach decorations to a text area, so an
-                            // invalid decoration list cannot be produced here.
-                            // Drop the layer rather than panic if it ever is.
-                        }
-                    }
+                    log_prepare_error(result);
+                    immediate.ready = result.is_ok();
+
+                    let slot = if immediate.ready {
+                        Slot::Immediate(self.prepare_layer)
+                    } else {
+                        Slot::Skipped
+                    };
+
+                    self.prepare_layer += 1;
+
+                    slot
                 }
                 Item::Cached {
                     transformation,
                     cache,
-                } => {
-                    self.storage.prepare(
-                        device,
-                        queue,
-                        &viewport.0,
-                        encoder,
-                        pipeline.format,
-                        &pipeline.cache,
-                        cache,
-                        layer_transformation * *transformation,
-                        layer_bounds * layer_transformation,
-                    );
-                }
-            }
+                } => self.storage.prepare(
+                    device,
+                    queue,
+                    &viewport.0,
+                    pipeline.format,
+                    &pipeline.cache,
+                    cache,
+                    layer_transformation * *transformation,
+                    layer_bounds * layer_transformation,
+                ),
+            };
+
+            self.slots.push(slot);
         }
     }
 
+    /// Seal every atlas opened this frame and upload its streams. Blur
+    /// passes are encoded into `encoder`, so it must be the encoder the
+    /// text is drawn with, or be submitted before it.
+    pub fn finish(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.atlas_open
+            && let Some(atlas) = &mut self.atlas
+        {
+            atlas.finish_frame(
+                device,
+                queue,
+                encoder,
+                self.renderers
+                    .iter_mut()
+                    .filter(|immediate| immediate.ready)
+                    .map(|immediate| &mut immediate.renderer),
+            );
+        }
+
+        self.storage.finish(device, queue, encoder);
+    }
+
+    /// Draws the batch whose first slot is `start`, returning the number of
+    /// slots it consumed.
     pub fn render<'a>(
         &'a self,
-        atlas: &'a sluggrs::TextAtlas,
         viewport: &'a Viewport,
         start: usize,
         batch: &'a Batch,
         bounds: Rectangle<u32>,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) -> usize {
-        let mut layer_count = 0;
-
         render_pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
 
-        for item in batch {
-            match item {
-                Item::Group { .. } => {
-                    let renderer = &self.renderers[start + layer_count];
+        for index in start..start + batch.len() {
+            let (atlas, renderer) = match self.slots.get(index) {
+                Some(Slot::Immediate(layer)) => {
+                    let Some(atlas) = &self.atlas else {
+                        continue;
+                    };
 
-                    renderer
-                        .render(atlas, &viewport.0, render_pass)
-                        .expect("Render text");
+                    (atlas, &self.renderers[*layer].renderer)
+                }
+                Some(Slot::Cached { id, placement }) => {
+                    let Some((atlas, placement)) = self.storage.get(*id, *placement) else {
+                        continue;
+                    };
 
-                    layer_count += 1;
+                    (atlas, &placement.renderer)
                 }
-                Item::Cached { cache, .. } => {
-                    if let Some((cached_atlas, upload)) = self.storage.get(cache) {
-                        upload
-                            .renderer
-                            .render(cached_atlas, &viewport.0, render_pass)
-                            .expect("Render cached text");
-                    }
-                }
+                Some(Slot::Skipped) | None => continue,
+            };
+
+            if let Err(error) = renderer.render(atlas, &viewport.0, render_pass) {
+                // Every drawable slot recorded or replayed and was finished
+                // this frame, so this is a lifecycle bug, not a
+                // recoverable condition.
+                log::error!("Text slot {index} failed to render: {error}");
+                debug_assert!(false, "text slot {index} failed to render: {error}");
             }
         }
 
-        layer_count
+        batch.len()
     }
 
     pub fn trim(&mut self) {
+        if self.atlas_open
+            && let Some(atlas) = &mut self.atlas
+        {
+            atlas.trim();
+        }
+
+        self.atlas_open = false;
+
+        for immediate in &mut self.renderers {
+            immediate.ready = false;
+        }
+
         self.cache.trim();
         self.storage.trim();
 
+        self.slots.clear();
         self.prepare_layer = 0;
     }
 }
 
-fn prepare(
-    device: &wgpu::Device,
+fn new_renderer(atlas: &mut sluggrs::TextAtlas, device: &wgpu::Device) -> sluggrs::TextRenderer {
+    sluggrs::TextRenderer::new(atlas, device, wgpu::MultisampleState::default(), None)
+}
+
+/// Strong references to a payload's weak sources, held across a replay or
+/// record so the set that was counted is the set that gets drawn.
+enum Source {
+    Paragraph(#[allow(dead_code)] Paragraph),
+    Editor(#[allow(dead_code)] Editor),
+    Raw(#[allow(dead_code)] Arc<sluggrs::Buffer>),
+}
+
+fn live_sources(sections: &[Text]) -> Vec<Source> {
+    sections
+        .iter()
+        .filter_map(|section| match section {
+            Text::Paragraph { paragraph, .. } => paragraph.upgrade().map(Source::Paragraph),
+            Text::Editor { editor, .. } => editor.upgrade().map(Source::Editor),
+            Text::Raw { raw, .. } => raw.buffer.upgrade().map(Source::Raw),
+            Text::Cached { .. } => None,
+        })
+        .collect()
+}
+
+fn log_prepare_error(result: Result<(), sluggrs::PrepareError>) {
+    match result {
+        Ok(()) => {}
+        Err(sluggrs::PrepareError::AtlasFull) => {
+            // If the atlas cannot grow, then all bets are off. The stream is
+            // dropped from this frame rather than panicking.
+            log::warn!("Text atlas is full; dropping a text stream");
+        }
+        Err(sluggrs::PrepareError::Decoration(error)) => {
+            // We never attach decorations to a text area, so an invalid
+            // decoration list cannot be produced here.
+            log::error!("Invalid text decorations: {error}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record(
     queue: &wgpu::Queue,
     viewport: &sluggrs::Viewport,
-    encoder: &mut wgpu::CommandEncoder,
     renderer: &mut sluggrs::TextRenderer,
     atlas: &mut sluggrs::TextAtlas,
     buffer_cache: &mut BufferCache,
@@ -652,18 +832,12 @@ fn prepare(
             })
         });
 
-    let mut swash_cache = sluggrs::SwashCache::new();
-
-    renderer.prepare(
-        device,
+    renderer.record_with_depth(
         queue,
-        encoder,
         font_system,
         atlas,
         viewport,
         text_areas,
-        &mut swash_cache,
-    )?;
-
-    Ok(())
+        |_| 0.0,
+    )
 }

@@ -34,7 +34,7 @@ impl Engine {
             format,
 
             quad_pipeline: quad::Pipeline::new(&device, format),
-            text_pipeline: text::Pipeline::new(&device, &queue, format),
+            text_pipeline: text::Pipeline::new(&device, format),
             triangle_pipeline: triangle::Pipeline::new(&device, format, antialiasing),
 
             #[cfg(any(feature = "image", feature = "svg"))]
@@ -59,8 +59,6 @@ impl Engine {
     }
 
     pub fn trim(&mut self) {
-        self.text_pipeline.trim();
-
         self.primitive_storage
             .write()
             .expect("primitive storage should be writable")
