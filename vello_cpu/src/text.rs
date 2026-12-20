@@ -107,7 +107,6 @@ impl Pipeline {
         let line_height = f32::from(line_height);
 
         let mut font_system = font_system().write().expect("Write font system");
-        let font_system = font_system.raw();
 
         let key = cache::Key {
             bounds: bounds.size(),
@@ -121,7 +120,7 @@ impl Pipeline {
             align_x,
         };
 
-        let (_, entry) = self.cache.get_mut().allocate(font_system, key);
+        let (_, entry) = self.cache.get_mut().allocate(&mut font_system, key);
 
         let width = entry.min_bounds().width;
         let height = entry.min_bounds().height;
@@ -139,7 +138,7 @@ impl Pipeline {
         };
 
         draw(
-            font_system,
+            font_system.raw(),
             &mut self.glyph_cache,
             entry.buffer(),
             Point::new(x, y),

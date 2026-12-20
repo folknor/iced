@@ -12,6 +12,8 @@ pub struct Cache {
     entries: FxHashMap<KeyHash, Entry>,
     aliases: FxHashMap<KeyHash, KeyHash>,
     recently_used: FxHashSet<KeyHash>,
+    /// The font system version every entry was shaped under.
+    version: text::Version,
 }
 
 impl Cache {
@@ -26,11 +28,27 @@ impl Cache {
     }
 
     /// Allocates a text [`Entry`] if it is not already present in the [`Cache`].
+    ///
+    /// Entries shaped before the font system's current
+    /// [`version`](text::FontSystem::version) are evicted first, so text
+    /// picks up fonts loaded after it was cached. Changes made through
+    /// [`raw`](text::FontSystem::raw) do not bump the version and are not
+    /// noticed.
     pub fn allocate(
         &mut self,
-        font_system: &mut cosmic_text::FontSystem,
+        font_system: &mut text::FontSystem,
         key: Key<'_>,
     ) -> (KeyHash, &Entry) {
+        let version = font_system.version();
+
+        if version != self.version {
+            self.entries.clear();
+            self.aliases.clear();
+            self.recently_used.clear();
+            self.version = version;
+        }
+
+        let font_system = font_system.raw();
         let hash = key.hash(FxHasher::default());
 
         if let Some(hash) = self.aliases.get(&hash) {

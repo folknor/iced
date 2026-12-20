@@ -4,7 +4,7 @@ use crate::core::{Rectangle, Size, Transformation, Vector};
 use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
-use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
+use crate::graphics::text::{Editor, Paragraph, Version, font_system, to_color};
 use crate::nudge;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -91,6 +91,9 @@ struct Placement {
     /// were alive when recorded. Sources only ever die, so an unchanged
     /// count means an unchanged set.
     live_sources: usize,
+    /// The font system version the stream was recorded under. Replay skips
+    /// the text cache, so this is what makes a late font load reach it.
+    font_version: Version,
     /// Whether the last record succeeded. A failed record leaves the
     /// stream unusable for replay.
     valid: bool,
@@ -167,6 +170,11 @@ impl Storage {
         let sources = live_sources(&cache.text);
         let live_sources = sources.len();
 
+        // Held through the replay decision and the replay itself, so a font
+        // cannot load between checking the version and reusing the stream.
+        let fonts = font_system().read().expect("Read font system");
+        let font_version = fonts.version();
+
         let exact = upload.placements.iter().position(|placement| {
             !placement.claimed
                 && placement.valid
@@ -174,6 +182,7 @@ impl Storage {
                 && placement.transformation == transformation
                 && placement.bounds == bounds
                 && placement.live_sources == live_sources
+                && placement.font_version == font_version
         });
 
         let index = match exact {
@@ -195,6 +204,7 @@ impl Storage {
                         transformation,
                         bounds,
                         live_sources,
+                        font_version,
                         valid: false,
                         claimed: false,
                         ready: false,
@@ -220,8 +230,11 @@ impl Storage {
                 .replay(&mut group.atlas, viewport)
                 .is_ok();
 
+        // Recording takes the write lock.
+        drop(fonts);
+
         if !replayed {
-            let result = record(
+            let (result, font_version) = record(
                 queue,
                 viewport,
                 &mut placement.renderer,
@@ -238,6 +251,7 @@ impl Storage {
             placement.transformation = transformation;
             placement.bounds = bounds;
             placement.live_sources = live_sources;
+            placement.font_version = font_version;
 
             // Replay allocates nothing, so trimming after one would evict
             // every shaped buffer. Only trim after a record.
@@ -445,7 +459,9 @@ impl State {
                     }
 
                     let immediate = &mut self.renderers[self.prepare_layer];
-                    let result = record(
+                    // Immediate streams record every frame, so the version
+                    // is only needed by cached placements.
+                    let (result, _) = record(
                         queue,
                         &viewport.0,
                         &mut immediate.renderer,
@@ -628,9 +644,12 @@ fn record(
     sections: &[Text],
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
-) -> Result<(), sluggrs::PrepareError> {
-    let mut font_system = font_system().write().expect("Write font system");
-    let font_system = font_system.raw();
+) -> (Result<(), sluggrs::PrepareError>, Version) {
+    // Held through the whole record, so cache allocations and the sluggrs
+    // record see the returned version. Paragraph, editor and raw buffers
+    // arrive already shaped and may predate it.
+    let mut fonts = font_system().write().expect("Write font system");
+    let version = fonts.version();
 
     enum Allocation {
         Paragraph(Paragraph),
@@ -657,7 +676,7 @@ fn record(
                 ..
             } => {
                 let (key, _) = buffer_cache.allocate(
-                    font_system,
+                    &mut fonts,
                     text_cache::Key {
                         content,
                         size: f32::from(*size),
@@ -847,5 +866,8 @@ fn record(
             Some((area, identity))
         });
 
-    renderer.record_with_identities(queue, font_system, atlas, viewport, text_areas, |_| 0.0)
+    let result =
+        renderer.record_with_identities(queue, fonts.raw(), atlas, viewport, text_areas, |_| 0.0);
+
+    (result, version)
 }
