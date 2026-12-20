@@ -184,16 +184,7 @@ impl Storage {
                     .iter()
                     .position(|placement| !placement.claimed)
                 {
-                    let placement = &mut upload.placements[index];
-
-                    // sluggrs keys its per-area cache by buffer address and
-                    // does not compare contents. A different payload can
-                    // hold a new buffer at a dead buffer's address, so it
-                    // gets a fresh stream.
-                    if !sync::Weak::ptr_eq(&placement.payload, &payload) {
-                        placement.renderer = new_renderer(&mut group.atlas, device);
-                        placement.payload = payload;
-                    }
+                    upload.placements[index].payload = payload;
 
                     index
                 } else {
@@ -266,7 +257,12 @@ impl Storage {
         }
     }
 
-    fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
+    fn finish(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         for (key, group) in &mut self.groups {
             if !group.open {
                 continue;
@@ -688,107 +684,118 @@ fn record(
         .iter()
         .zip(allocations.iter())
         .filter_map(|(section, allocation)| {
-            let (buffer, hint_factor, position, color, clip_bounds, transformation) = match section
-            {
-                Text::Paragraph {
-                    position,
-                    color,
-                    clip_bounds,
-                    transformation,
-                    ..
-                } => {
-                    use crate::core::text::Paragraph as _;
-
-                    let Some(Allocation::Paragraph(paragraph)) = allocation else {
-                        return None;
-                    };
-
-                    (
-                        paragraph.buffer(),
-                        paragraph.hint_factor(),
-                        *position,
-                        *color,
-                        *clip_bounds,
-                        *transformation,
-                    )
-                }
-                Text::Editor {
-                    position,
-                    color,
-                    clip_bounds,
-                    transformation,
-                    ..
-                } => {
-                    use crate::core::text::Editor as _;
-
-                    let Some(Allocation::Editor(editor)) = allocation else {
-                        return None;
-                    };
-
-                    (
-                        editor.buffer(),
-                        editor.hint_factor(),
-                        *position,
-                        *color,
-                        *clip_bounds,
-                        *transformation,
-                    )
-                }
-                Text::Cached {
-                    bounds,
-                    align_x,
-                    align_y,
-                    color,
-                    clip_bounds,
-                    ..
-                } => {
-                    let Some(Allocation::Cache(key)) = allocation else {
-                        return None;
-                    };
-
-                    let entry = buffer_cache.get(key).expect("Get cached buffer");
-
-                    let mut position = bounds.position();
-
-                    position.x = match align_x {
-                        Alignment::Default | Alignment::Left | Alignment::Justified => position.x,
-                        Alignment::Center => position.x - entry.min_bounds.width / 2.0,
-                        Alignment::Right => position.x - entry.min_bounds.width,
-                    };
-
-                    position.y = match align_y {
-                        alignment::Vertical::Top => position.y,
-                        alignment::Vertical::Center => position.y - entry.min_bounds.height / 2.0,
-                        alignment::Vertical::Bottom => position.y - entry.min_bounds.height,
-                    };
-
-                    (
-                        &entry.buffer,
-                        None,
+            // Paragraph and cache layouts carry an identity, letting sluggrs
+            // reuse their glyph runs across frames. Editors and raw buffers
+            // have none and are walked on every record.
+            let (buffer, layout_id, hint_factor, position, color, clip_bounds, transformation) =
+                match section {
+                    Text::Paragraph {
                         position,
-                        *color,
-                        *clip_bounds,
-                        Transformation::IDENTITY,
-                    )
-                }
-                Text::Raw {
-                    raw,
-                    transformation,
-                } => {
-                    let Some(Allocation::Raw(buffer)) = allocation else {
-                        return None;
-                    };
+                        color,
+                        clip_bounds,
+                        transformation,
+                        ..
+                    } => {
+                        use crate::core::text::Paragraph as _;
 
-                    (
-                        buffer.as_ref(),
-                        None,
-                        raw.position,
-                        raw.color,
-                        raw.clip_bounds,
-                        *transformation,
-                    )
-                }
-            };
+                        let Some(Allocation::Paragraph(paragraph)) = allocation else {
+                            return None;
+                        };
+
+                        (
+                            paragraph.buffer(),
+                            Some(paragraph.layout_id()),
+                            paragraph.hint_factor(),
+                            *position,
+                            *color,
+                            *clip_bounds,
+                            *transformation,
+                        )
+                    }
+                    Text::Editor {
+                        position,
+                        color,
+                        clip_bounds,
+                        transformation,
+                        ..
+                    } => {
+                        use crate::core::text::Editor as _;
+
+                        let Some(Allocation::Editor(editor)) = allocation else {
+                            return None;
+                        };
+
+                        (
+                            editor.buffer(),
+                            None,
+                            editor.hint_factor(),
+                            *position,
+                            *color,
+                            *clip_bounds,
+                            *transformation,
+                        )
+                    }
+                    Text::Cached {
+                        bounds,
+                        align_x,
+                        align_y,
+                        color,
+                        clip_bounds,
+                        ..
+                    } => {
+                        let Some(Allocation::Cache(key)) = allocation else {
+                            return None;
+                        };
+
+                        let entry = buffer_cache.get(key).expect("Get cached buffer");
+
+                        let mut position = bounds.position();
+
+                        position.x = match align_x {
+                            Alignment::Default | Alignment::Left | Alignment::Justified => {
+                                position.x
+                            }
+                            Alignment::Center => position.x - entry.min_bounds().width / 2.0,
+                            Alignment::Right => position.x - entry.min_bounds().width,
+                        };
+
+                        position.y = match align_y {
+                            alignment::Vertical::Top => position.y,
+                            alignment::Vertical::Center => {
+                                position.y - entry.min_bounds().height / 2.0
+                            }
+                            alignment::Vertical::Bottom => position.y - entry.min_bounds().height,
+                        };
+
+                        (
+                            entry.buffer(),
+                            Some(entry.layout_id()),
+                            None,
+                            position,
+                            *color,
+                            *clip_bounds,
+                            Transformation::IDENTITY,
+                        )
+                    }
+                    Text::Raw {
+                        raw,
+                        transformation,
+                    } => {
+                        let Some(Allocation::Raw(buffer)) = allocation else {
+                            return None;
+                        };
+
+                        (
+                            buffer.as_ref(),
+                            None,
+                            None,
+                            raw.position,
+                            raw.color,
+                            raw.clip_bounds,
+                            *transformation,
+                        )
+                    }
+                };
 
             let clip_bounds = layer_bounds
                 .intersection(&(clip_bounds * transformation * layer_transformation))
@@ -816,7 +823,7 @@ fn record(
                 scale /= hint_factor;
             }
 
-            Some(sluggrs::TextArea {
+            let area = sluggrs::TextArea {
                 buffer,
                 left: position.x,
                 top: position.y,
@@ -829,15 +836,16 @@ fn record(
                 },
                 default_color: to_color(color),
                 decorations: &[],
-            })
+            };
+
+            // Layout ids are unique per layout, so the revision is unused.
+            let identity = layout_id.map(|source_id| sluggrs::SourceIdentity {
+                source_id,
+                revision: 0,
+            });
+
+            Some((area, identity))
         });
 
-    renderer.record_with_depth(
-        queue,
-        font_system,
-        atlas,
-        viewport,
-        text_areas,
-        |_| 0.0,
-    )
+    renderer.record_with_identities(queue, font_system, atlas, viewport, text_areas, |_| 0.0)
 }

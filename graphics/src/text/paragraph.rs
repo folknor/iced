@@ -30,6 +30,10 @@ struct Internal {
     hint_factor: f32,
     selection: Option<Selection>,
     last_click: Option<Point>,
+    /// Names the buffer's current shaping and scroll. See
+    /// [`text::next_layout_id`]. Copy-on-write clones share it until one
+    /// of them changes its layout.
+    layout_id: u64,
 }
 
 #[derive(Clone)]
@@ -66,8 +70,25 @@ impl Paragraph {
         }
     }
 
+    /// Returns the identity of the paragraph's current layout.
+    ///
+    /// It changes on every operation that may reshape or scroll the buffer,
+    /// even when the layout turns out unchanged. Selection-only changes
+    /// keep it.
+    pub fn layout_id(&self) -> u64 {
+        self.internal().layout_id
+    }
+
     fn internal(&self) -> &Arc<Internal> {
         &self.0
+    }
+
+    /// Mutable access for changes that may reshape or scroll the buffer.
+    /// Rotates the layout id up front, before knowing whether it will.
+    fn relayout(&mut self) -> &mut Internal {
+        let paragraph = Arc::make_mut(&mut self.0);
+        paragraph.layout_id = text::next_layout_id();
+        paragraph
     }
 }
 
@@ -130,6 +151,7 @@ impl core::text::Paragraph for Paragraph {
             version: font_system.version(),
             selection: None,
             last_click: None,
+            layout_id: text::next_layout_id(),
         }))
     }
 
@@ -219,11 +241,12 @@ impl core::text::Paragraph for Paragraph {
             version: font_system.version(),
             selection: None,
             last_click: None,
+            layout_id: text::next_layout_id(),
         }))
     }
 
     fn resize(&mut self, new_bounds: Size) {
-        let paragraph = Arc::make_mut(&mut self.0);
+        let paragraph = self.relayout();
 
         let mut font_system = text::font_system().write().expect("Write font system");
 
@@ -465,7 +488,8 @@ impl core::text::Paragraph for Paragraph {
     fn select(&mut self, start: Point, end: Point, target: Target) {
         use cosmic_text::Edit;
 
-        let paragraph = Arc::make_mut(&mut self.0);
+        // Click and drag actions reshape the borrowed buffer
+        let paragraph = self.relayout();
         let mut font_system = text::font_system().write().expect("write font system");
 
         // Simulate a selection drag
@@ -637,6 +661,7 @@ impl Default for Internal {
             hint_factor: 1.0,
             selection: None,
             last_click: None,
+            layout_id: text::next_layout_id(),
         }
     }
 }

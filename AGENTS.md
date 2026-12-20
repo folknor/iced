@@ -43,7 +43,11 @@ of iced-rs/iced.
 ## sluggrs
 
 Pinned by git rev to https://github.com/folknor/sluggrs (local checkout at
-`../sluggrs`). Its `wgpu` and `cosmic-text` must match iced's exactly (same
+`../sluggrs`). iced depends on its private `sluggrs-cosmic` workspace
+package, the cosmic-text facade, under the local name `sluggrs`; the
+published `sluggrs` crate is the neutral core it builds on. The contract
+iced's `wgpu/src/text.rs` follows is sluggrs's `reference/wgpu-renderer.md`.
+Its `wgpu` and `cosmic-text` must match iced's exactly (same
 major, same cosmic-text git rev). A mismatch shows up in `cargo update` as a
 second wgpu or cosmic-text being locked. Fix it in sluggrs, push, then bump
 the rev here. To try unpushed sluggrs work, use

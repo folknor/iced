@@ -30,13 +30,13 @@ impl Cache {
         &mut self,
         font_system: &mut cosmic_text::FontSystem,
         key: Key<'_>,
-    ) -> (KeyHash, &mut Entry) {
+    ) -> (KeyHash, &Entry) {
         let hash = key.hash(FxHasher::default());
 
         if let Some(hash) = self.aliases.get(&hash) {
             let _ = self.recently_used.insert(*hash);
 
-            return (*hash, self.entries.get_mut(hash).unwrap());
+            return (*hash, self.entries.get(hash).unwrap());
         }
 
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(hash) {
@@ -64,6 +64,7 @@ impl Cache {
             let _ = entry.insert(Entry {
                 buffer,
                 min_bounds: bounds,
+                layout_id: text::next_layout_id(),
             });
 
             for bounds in [
@@ -83,7 +84,7 @@ impl Cache {
 
         let _ = self.recently_used.insert(hash);
 
-        (hash, self.entries.get_mut(&hash).unwrap())
+        (hash, self.entries.get(&hash).unwrap())
     }
 
     /// Trims the [`Cache`].
@@ -133,6 +134,10 @@ impl Key<'_> {
         self.bounds.height.to_bits().hash(&mut hasher);
         self.shaping.hash(&mut hasher);
         self.align_x.hash(&mut hasher);
+        // Allocation shapes with both, so entries differing only in either
+        // are different layouts.
+        self.wrapping.hash(&mut hasher);
+        self.ellipsis.hash(&mut hasher);
 
         hasher.finish()
     }
@@ -142,10 +147,29 @@ impl Key<'_> {
 pub type KeyHash = u64;
 
 /// A cache entry.
+///
+/// An entry's layout never changes after allocation, so its
+/// [`layout_id`](Self::layout_id) names it for as long as it lives.
 #[derive(Debug)]
 pub struct Entry {
+    buffer: cosmic_text::Buffer,
+    min_bounds: Size,
+    layout_id: u64,
+}
+
+impl Entry {
     /// The buffer of text, ready for drawing.
-    pub buffer: cosmic_text::Buffer,
+    pub fn buffer(&self) -> &cosmic_text::Buffer {
+        &self.buffer
+    }
+
     /// The minimum bounds of the text.
-    pub min_bounds: Size,
+    pub fn min_bounds(&self) -> Size {
+        self.min_bounds
+    }
+
+    /// The identity of this entry's layout. See [`text::next_layout_id`].
+    pub fn layout_id(&self) -> u64 {
+        self.layout_id
+    }
 }

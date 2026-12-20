@@ -2414,7 +2414,7 @@ dependencies = [
  "lyon",
  "resvg",
  "rustc-hash 2.1.5",
- "sluggrs-iced",
+ "sluggrs-cosmic",
  "thiserror 2.0.21",
  "wgpu",
 ]
@@ -5028,23 +5028,22 @@ dependencies = [
 [[package]]
 name = "sluggrs"
 version = "0.1.0"
-source = "git+https://github.com/folknor/sluggrs.git?rev=095e9a6ca56c52241a7f176b567ccf56ab2f8be5#095e9a6ca56c52241a7f176b567ccf56ab2f8be5"
+source = "git+https://github.com/folknor/sluggrs.git?rev=128111c5b1fcd1626bcf62f589a4a10a1a5250bb#128111c5b1fcd1626bcf62f589a4a10a1a5250bb"
 dependencies = [
  "bytemuck",
  "hotpath",
+ "log",
  "rustc-hash 2.1.5",
  "skrifa 0.44.0",
+ "wgpu",
 ]
 
 [[package]]
-name = "sluggrs-iced"
+name = "sluggrs-cosmic"
 version = "0.1.0"
-source = "git+https://github.com/folknor/sluggrs.git?rev=095e9a6ca56c52241a7f176b567ccf56ab2f8be5#095e9a6ca56c52241a7f176b567ccf56ab2f8be5"
+source = "git+https://github.com/folknor/sluggrs.git?rev=128111c5b1fcd1626bcf62f589a4a10a1a5250bb#128111c5b1fcd1626bcf62f589a4a10a1a5250bb"
 dependencies = [
- "bytemuck",
  "cosmic-text",
- "hotpath",
- "log",
  "rustc-hash 2.1.5",
  "skrifa 0.44.0",
  "sluggrs",

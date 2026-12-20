@@ -204,7 +204,7 @@ bytemuck = { version = "1.0", features = ["derive"] }
 bytes = "1.6"
 cargo-hot = { version = "0.1", package = "cargo-hot-protocol" }
 cosmic-text = { git = "https://github.com/hecrj/cosmic-text.git", rev = "6adc2364289fd241daed751948a03d0aea5a31ca" }
-sluggrs = { package = "sluggrs-iced", git = "https://github.com/folknor/sluggrs.git", rev = "095e9a6ca56c52241a7f176b567ccf56ab2f8be5" }
+sluggrs = { package = "sluggrs-cosmic", git = "https://github.com/folknor/sluggrs.git", rev = "128111c5b1fcd1626bcf62f589a4a10a1a5250bb" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 glam = "0.33.2"
 guillotiere = "0.6"

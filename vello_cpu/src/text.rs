@@ -123,8 +123,8 @@ impl Pipeline {
 
         let (_, entry) = self.cache.get_mut().allocate(font_system, key);
 
-        let width = entry.min_bounds.width;
-        let height = entry.min_bounds.height;
+        let width = entry.min_bounds().width;
+        let height = entry.min_bounds().height;
 
         let x = match align_x {
             Alignment::Default | Alignment::Left | Alignment::Justified => bounds.x,
@@ -141,7 +141,7 @@ impl Pipeline {
         draw(
             font_system,
             &mut self.glyph_cache,
-            &entry.buffer,
+            entry.buffer(),
             Point::new(x, y),
             color,
             renderer,

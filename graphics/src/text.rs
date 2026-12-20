@@ -115,6 +115,25 @@ impl Text {
 #[cfg(feature = "fira-sans")]
 pub const FIRA_SANS_REGULAR: &[u8] = include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice();
 
+/// Returns a new identity for an immutable text layout.
+///
+/// Identities are unique across every [`Paragraph`] snapshot and cache
+/// [`Entry`](cache::Entry) in the process. A renderer may retain work for a
+/// layout under its identity, so any change to a layout's shaping or scroll
+/// must give it a new one.
+///
+/// # Panics
+///
+/// Panics rather than wrap around once every `u64` has been handed out.
+pub fn next_layout_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("Text layout ids exhausted")
+}
+
 /// Returns the global [`FontSystem`].
 pub fn font_system() -> &'static RwLock<FontSystem> {
     static FONT_SYSTEM: OnceLock<RwLock<FontSystem>> = OnceLock::new();
